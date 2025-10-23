@@ -1,0 +1,1208 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Arca de Noé - El Juego de Memoria</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.min.js"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    
+    <script>
+        window.USER_FIREBASE_CONFIG = {
+            apiKey: "AIzaSyDvAkI_aBIiezkbSEwgdmpduaGKtw4XLOs",
+            authDomain: "controlceo-fdd05.firebaseapp.com",
+            projectId: "controlceo-fdd05",
+            storageBucket: "controlceo-fdd05.firebasestorage.app",
+            messagingSenderId: "207151362101",
+            appId: "1:207151362101:web:c768c129388c5b3f55417c"
+        };
+    </script>
+    
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, onSnapshot, collection, query, where, updateDoc, getDocs, orderBy, limit } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // --- Variables Globales de Firebase (PROPORCIONADAS POR EL ENTORNO o del usuario) ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        // Usar la configuración inyectada por el usuario o la del entorno como fallback
+        const firebaseConfig = window.USER_FIREBASE_CONFIG || (typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null);
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db = null;
+        let auth = null;
+        window.userId = 'anon_user';
+        window.userName = 'Jugador Anónimo'; // Nuevo: Almacena el nombre de usuario
+        let isFirebaseReady = false;
+
+        if (firebaseConfig) {
+            setLogLevel('Debug'); // Mostrar logs de debug en consola
+            
+            // Usar la configuración proporcionada para inicializar
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            async function authenticate() {
+                try {
+                    if (initialAuthToken) {
+                        await signInWithCustomToken(auth, initialAuthToken);
+                    } else {
+                        // Usar signInAnonymously si no hay token (comportamiento por defecto)
+                        await signInAnonymously(auth);
+                    }
+                } catch (error) {
+                    console.error("Error durante la autenticación de Firebase:", error);
+                    // Si falla la autenticación con token, intentar anónimo como fallback
+                    try {
+                        await signInAnonymously(auth);
+                    } catch (e) {
+                         console.error("Error final de autenticación:", e);
+                         alert("Error de autenticación. El Leaderboard no funcionará.");
+                    }
+                }
+            }
+
+            onAuthStateChanged(auth, (user) => {
+                isFirebaseReady = true;
+                if (user) {
+                    window.userId = user.uid;
+                    document.getElementById('user-id-display').textContent = `ID Sesión: ${user.uid}`;
+                } else {
+                    window.userId = 'anon_' + crypto.randomUUID().substring(0, 8); // ID Anónimo de fallback
+                    document.getElementById('user-id-display').textContent = `ID Anónimo: ${window.userId}`;
+                }
+                
+                // Inicializar la interfaz del juego después de la autenticación
+                window.initGameInterface(); 
+                
+                // Iniciar el listener del leaderboard una vez que tenemos la app id y el db
+                if (window.db && window.appId) {
+                     window.startLeaderboardListener();
+                }
+            });
+
+            authenticate();
+        } else {
+            console.error("Firebase config no disponible. El juego se ejecutará sin persistencia.");
+            window.initGameInterface(); 
+        }
+        
+        // Exponer funciones globales para que el código del juego las use
+        window.db = db;
+        window.auth = auth;
+        window.doc = doc;
+        window.setDoc = setDoc;
+        window.getDoc = getDoc;
+        window.collection = collection;
+        window.query = query;
+        window.where = where;
+        window.getDocs = getDocs;
+        window.onSnapshot = onSnapshot;
+        window.updateDoc = updateDoc;
+        window.orderBy = orderBy;
+        window.limit = limit;
+        window.isFirebaseReady = () => isFirebaseReady;
+        window.appId = appId;
+
+        // Función auxiliar para formatear segundos a MM:SS (necesaria para guardar en DB)
+        function formatTime(totalSeconds) {
+            const minutes = Math.floor(totalSeconds / 60);
+            const seconds = totalSeconds % 60;
+            return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+        }
+        window.formatTime = formatTime; // Exponer para uso global
+
+        window.getGameDocRef = (level) => {
+            if (!window.db || !window.userId || !appId) return null;
+            // Almacenamiento privado por usuario y nivel
+            const path = `/artifacts/${appId}/users/${window.userId}/memory_game_state`;
+            return doc(window.db, path, `level_${level}`);
+        };
+
+        window.saveGameState = async (level, score) => {
+            const docRef = window.getGameDocRef(level);
+            if (!docRef) return;
+            try {
+                await setDoc(docRef, { level: level, score: score, timestamp: Date.now() }, { merge: true });
+            } catch (e) {
+                console.error("Error al guardar el estado:", e);
+            }
+        };
+        
+        // Función para guardar el tiempo total en el leaderboard público
+        window.saveTotalTime = async (time) => {
+            if (!window.db || !window.userId || !appId || !window.isFirebaseReady()) return;
+            try {
+                // Usar una colección pública para el leaderboard de tiempos
+                const leaderboardRef = collection(window.db, `/artifacts/${appId}/public/data/leaderboard`);
+                
+                // Usar el userId como ID del documento, pero guardar el userName para mostrarlo
+                await setDoc(doc(leaderboardRef, window.userId), {
+                    userId: window.userId,
+                    userName: window.userName, // USAR el nombre capturado
+                    timeSeconds: time,
+                    formattedTime: formatTime(time),
+                    timestamp: Date.now()
+                }, { merge: true }); // Usar merge para actualizar si el usuario ya existe
+                console.log(`Tiempo total (${time}s) guardado en Leaderboard para ${window.userName}.`);
+            } catch (e) {
+                console.error("Error al guardar el tiempo total:", e);
+            }
+        };
+    </script>
+
+    <style>
+        /* Fuentes */
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700;900&display=swap');
+        
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #0b1a2d; /* Azul oscuro del arca */
+            color: #ffffff;
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 20px;
+        }
+
+        /* Estilo para la tarjeta */
+        .card {
+            background-color: #3b82f6; /* Azul brillante */
+            border: 3px solid #60a5fa;
+            transition: transform 0.5s ease-in-out, background-color 0.3s;
+            cursor: pointer;
+            perspective: 1000px;
+            height: 100%;
+            width: 100%;
+            border-radius: 12px;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.2);
+        }
+
+        /* Contenedor para el flip */
+        .card-inner {
+            position: relative;
+            width: 100%;
+            height: 100%;
+            text-align: center;
+            transition: transform 0.6s;
+            transform-style: preserve-3d;
+        }
+
+        /* Flip - Muestra el frente (contenido) al voltear */
+        .card.flipped .card-inner {
+            transform: rotateY(180deg);
+        }
+
+        /* Cara frontal y trasera */
+        .card-face {
+            position: absolute;
+            width: 100%;
+            height: 100%;
+            backface-visibility: hidden;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-size: 3rem;
+            border-radius: 9px;
+            user-select: none;
+        }
+
+        .card-front {
+            /* Cara del contenido (animal/comida) - Debe empezar oculta */
+            background-color: #bfdbfe; /* Azul claro para el contenido */
+            transform: rotateY(180deg); 
+        }
+        
+        .card-front.special {
+            background-color: #fef08a; /* Amarillo claro para niveles temáticos */
+        }
+
+        .card-back {
+            /* Cara del dorso ('?') - Debe empezar visible */
+            background-color: #1e40af; /* Azul oscuro */
+            color: white;
+            transform: rotateY(0deg); /* Asegura que la cara del dorso sea visible */
+            font-size: 1.5rem;
+            font-weight: bold;
+        }
+
+        /* Estilo para cuando se ha encontrado el par */
+        .card.matched {
+            pointer-events: none;
+            opacity: 0.5;
+            transform: scale(0.95);
+        }
+        
+        /* Animación de Intercambio */
+        @keyframes swap-animation {
+            0% { transform: translate(0, 0) rotate(0deg); opacity: 1; }
+            50% { transform: translate(var(--dx), var(--dy)) rotate(360deg) scale(1.1); opacity: 0.8; }
+            100% { transform: translate(0, 0) rotate(0deg); opacity: 1; }
+        }
+        
+        .swapping {
+            z-index: 10;
+            animation: swap-animation 1s ease-in-out forwards;
+        }
+        
+        .grid-container {
+            display: grid;
+            gap: 10px;
+            max-width: 600px;
+            width: 100%;
+            margin: auto;
+        }
+        
+        .guide-item {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 4px 8px;
+            border-radius: 8px;
+            background-color: #1c3d5a; /* Fondo para la guía */
+        }
+        
+        .time-low {
+            color: #f87171; /* Rojo cuando queda poco tiempo */
+            font-weight: 900;
+            transform: scale(1.1);
+        }
+
+        .leaderboard-row:nth-child(odd) {
+            background-color: #0d47a1;
+        }
+        .leaderboard-row:nth-child(even) {
+            background-color: #1565c0;
+        }
+        .leaderboard-row.current-user {
+            background-color: #fbc02d;
+            color: #101010;
+            font-weight: bold;
+        }
+    </style>
+</head>
+<body class="p-4 sm:p-8">
+
+    <div id="login-overlay" class="fixed inset-0 bg-black bg-opacity-90 flex items-center justify-center z-50">
+        <div class="bg-[#1e40af] p-8 rounded-xl shadow-2xl text-center max-w-sm w-full">
+            <h2 class="text-3xl font-extrabold mb-4 text-white">¡Bienvenido al Arca!</h2>
+            <p class="text-gray-200 mb-6">Para registrar tus mejores tiempos, ingresa tu alias o nombre:</p>
+            
+            <input 
+                type="text" 
+                id="username-input" 
+                placeholder="Tu Nombre/Alias"
+                maxlength="20"
+                class="w-full p-3 mb-4 rounded-lg text-gray-900 focus:outline-none focus:ring-4 focus:ring-yellow-400"
+            >
+            
+            <button id="start-game-button" class="px-6 py-3 bg-yellow-500 hover:bg-yellow-600 text-gray-900 font-bold rounded-lg shadow-lg transition-colors w-full disabled:opacity-50" disabled>
+                Cargando...
+            </button>
+            <p id="auth-status" class="text-sm mt-3 text-gray-300">Esperando conexión de Firebase...</p>
+        </div>
+    </div>
+
+
+    <div id="game-container" class="w-full max-w-xl bg-[#134e4a] p-6 rounded-2xl shadow-2xl transition-all duration-300 hidden">
+        <h1 class="text-3xl sm:text-4xl font-bold text-center mb-4 text-[#fcd34d]">El Arca de Noé - Memoria</h1>
+        
+        <div id="status-bar" class="flex justify-between items-center mb-4 p-3 bg-[#0f766e] rounded-xl text-lg font-mono shadow-inner">
+            <span id="level-display" class="font-bold text-[#f0fdfa]">Nivel: 1</span>
+            <span id="timer-display" class="font-bold text-[#f0fdfa]">Tiempo: --</span>
+            <span id="score-display" class="font-bold text-[#f0fdfa]">Pares: 0</span>
+        </div>
+        
+        <div class="flex justify-between items-center mb-4">
+            <span id="player-name-display" class="text-base font-semibold text-yellow-300">
+                Jugador:
+            </span>
+            <span id="total-time-display" class="text-sm text-gray-300">
+                Tiempo Total: 00:00
+            </span>
+            <button id="show-leaderboard" class="flex items-center space-x-1 px-3 py-1 bg-yellow-500 hover:bg-yellow-600 text-gray-900 text-sm font-semibold rounded-lg transition-colors">
+                <i data-lucide="trophy" class="w-4 h-4"></i>
+                <span>Mejores Tiempos</span>
+            </button>
+        </div>
+        
+        <div class="text-center mb-4">
+             <button id="logout-button" class="px-3 py-1 bg-red-700 hover:bg-red-800 text-white text-xs font-semibold rounded-lg transition-colors hidden">
+                 Cerrar Sesión (Cambiar Nombre)
+             </button>
+        </div>
+        <div id="special-guide" class="hidden mb-4 p-2 bg-yellow-600/30 rounded-lg border-2 border-yellow-500 shadow-md">
+            <h3 class="text-center font-bold text-yellow-100 text-sm mb-1">Guía Especial (Animal - Par):</h3>
+            <div id="guide-pairs" class="flex flex-wrap justify-center gap-2">
+                </div>
+        </div>
+
+        <div id="game-board" class="grid-container">
+            </div>
+        
+        <div id="message-overlay" class="fixed inset-0 bg-black bg-opacity-80 flex items-center justify-center hidden z-50">
+            <div id="message-box" class="bg-white p-8 rounded-xl shadow-2xl text-center max-w-sm transform transition-transform duration-500 scale-0">
+                <h2 id="message-title" class="text-3xl font-bold mb-4 text-[#065f46]">¡Comienza el Juego!</h2>
+                <p id="message-text" class="text-gray-700 mb-6">Encuentra todos los pares de animales para pasar de nivel.</p>
+                <button id="action-button" class="px-6 py-3 bg-[#10b981] hover:bg-[#059669] text-white font-bold rounded-lg shadow-lg transition-colors">
+                    Iniciar Nivel 1
+                </button>
+            </div>
+        </div>
+
+        <div id="leaderboard-overlay" class="fixed inset-0 bg-black bg-opacity-80 flex items-center justify-center hidden z-50">
+            <div class="bg-[#1e40af] p-6 rounded-xl shadow-2xl text-center max-w-lg w-full">
+                <h2 class="text-3xl font-extrabold mb-4 text-white flex items-center justify-center">
+                    <i data-lucide="trophy" class="w-7 h-7 mr-2 text-yellow-400"></i> Mejores Tiempos Globales
+                </h2>
+                
+                <div class="bg-blue-800 rounded-lg overflow-hidden">
+                    <div class="flex font-bold text-sm text-yellow-300 p-2 border-b border-blue-900">
+                        <span class="w-1/6">#</span>
+                        <span class="w-3/6 text-left">Jugador</span>
+                        <span class="w-2/6 text-right">Tiempo</span>
+                    </div>
+                    <div id="leaderboard-list" class="divide-y divide-blue-700 max-h-80 overflow-y-auto">
+                        <p class="p-4 text-gray-300">Cargando mejores tiempos...</p>
+                    </div>
+                </div>
+
+                <button id="close-leaderboard" class="mt-6 px-6 py-2 bg-red-500 hover:bg-red-600 text-white font-bold rounded-lg transition-colors">
+                    Cerrar
+                </button>
+            </div>
+        </div>
+        
+        <p id="user-id-display" class="text-xs text-center mt-4 text-gray-400 break-all">Cargando...</p>
+    </div>
+
+    <script>
+        // Inicializar Lucide Icons
+        document.addEventListener('DOMContentLoaded', () => {
+             lucide.createIcons();
+        });
+
+        // ====================================================================
+        // === CONFIGURACIÓN GLOBAL Y EMOJIS ===
+        // ====================================================================
+        
+        // Emojis estándar para niveles de memoria clásica 
+        const STANDARD_EMOJIS = ['🐘', '🦒', '🦁', '🦓', '🐧', '🐻', '🦊', '🐷', '🐸', '🐺', '🦉', '🦋', '🐒', '🐅', '🦌', '🐳'];
+
+        // Emojis para Nivel 8: Comida (6 pares, 12 cartas)
+        const FOOD_PAIRS = [ 
+            ['🐇', '🥕'], ['🐒', '🍌'], ['🐄', '🌿'], ['🐎', '🌾'], 
+            ['🐼', '🎍'], ['🐿️', '🌰'] 
+        ];
+        
+        // Pares para Hábitat
+        const HABITAT_PAIRS = [
+            ['🐧', '🧊'], ['🐪', '🏜️'], ['🐒', '🌴'], ['🐐', '⛰️'], 
+            ['🐕', '🏠'], ['🐢', '🌱'], ['🐳', '🌊'], ['🦉', '🌲']
+        ];
+        
+        // Configuración de los 10 Niveles (MODIFICADOS 9 y 10)
+        const LEVELS = [
+            // Nivel 0 (No usado, índices de 1 a 10)
+            null, 
+            
+            // Nivel 1: 3 pares (6 cartas)
+            { pairs: 3, emojis: STANDARD_EMOJIS, swapOnMistake: 0, specialTheme: null, timeLimit: 60 },
+            // Nivel 2: 4 pares (8 cartas)
+            { pairs: 4, emojis: STANDARD_EMOJIS, swapOnMistake: 0, specialTheme: null, timeLimit: 60 },
+            // Nivel 3: 5 pares (10 cartas)
+            { pairs: 5, emojis: STANDARD_EMOJIS, swapOnMistake: 0, specialTheme: null, timeLimit: 60 },
+            // Nivel 4: 6 pares (12 cartas)
+            { pairs: 6, emojis: STANDARD_EMOJIS, swapOnMistake: 0, specialTheme: null, timeLimit: 60 },
+            
+            // Nivel 5: 6 pares (12 cartas) + Swap 2
+            { pairs: 6, emojis: STANDARD_EMOJIS, swapOnMistake: 2, specialTheme: null, timeLimit: 75 },
+            // Nivel 6: 6 pares (12 cartas) + Swap 4
+            { pairs: 6, emojis: STANDARD_EMOJIS, swapOnMistake: 4, specialTheme: null, timeLimit: 75 },
+            // Nivel 7: 8 pares (16 cartas) - Dificultad Aumentada
+            { pairs: 8, emojis: STANDARD_EMOJIS, swapOnMistake: 0, specialTheme: null, timeLimit: 90 },
+            
+            // Nivel 8: TEMÁTICO - Comida (6 pares, 12 cartas)
+            { pairs: 6, emojis: FOOD_PAIRS.flat(), swapOnMistake: 0, specialTheme: FOOD_PAIRS, timeLimit: 45 }, 
+            
+            // Nivel 9: TEMÁTICO - Hábitat (6 pares, 12 cartas) - AUMENTADO
+            { pairs: 6, emojis: HABITAT_PAIRS.slice(0, 6).flat(), swapOnMistake: 0, specialTheme: HABITAT_PAIRS.slice(0, 6), timeLimit: 45 },
+            
+            // Nivel 10: TEMÁTICO - Hábitat (8 pares, 16 cartas) - AUMENTADO
+            { pairs: 8, emojis: HABITAT_PAIRS.flat(), swapOnMistake: 0, specialTheme: HABITAT_PAIRS, timeLimit: 60 },
+        ];
+        
+        const MAX_LEVEL = LEVELS.length - 1;
+
+        // ====================================================================
+        // === ESTADO DEL JUEGO ===
+        // ====================================================================
+        
+        let currentLevel = 1;
+        let firstCard = null; 
+        let secondCard = null; 
+        let lockBoard = false; 
+        let matchedPairs = 0; 
+        
+        let timeRemaining = 0; 
+        let timerId = null; 
+        let totalGameTime = 0; // Tiempo total acumulado SÓLO DURANTE EL JUEGO (en segundos)
+        let totalTimerId = null; 
+        let timeBeforeCurrentLevel = 0; // Tiempo total acumulado al inicio del nivel (clave para reintentar)
+
+        // Elementos del DOM
+        const gameContainer = document.getElementById('game-container');
+        const loginOverlay = document.getElementById('login-overlay');
+        const usernameInput = document.getElementById('username-input');
+        const startGameButton = document.getElementById('start-game-button');
+        const authStatus = document.getElementById('auth-status');
+        const playerNameDisplay = document.getElementById('player-name-display');
+        const logoutButton = document.getElementById('logout-button'); // NUEVO ELEMENTO
+        
+        const gameBoardEl = document.getElementById('game-board');
+        const levelDisplayEl = document.getElementById('level-display');
+        const scoreDisplayEl = document.getElementById('score-display');
+        const timerDisplayEl = document.getElementById('timer-display');
+        const totalTimeDisplayEl = document.getElementById('total-time-display');
+        const messageOverlay = document.getElementById('message-overlay');
+        const messageBox = document.getElementById('message-box');
+        const messageTitle = document.getElementById('message-title');
+        const messageText = document.getElementById('message-text');
+        const actionButton = document.getElementById('action-button'); 
+        const specialGuideEl = document.getElementById('special-guide');
+        const guidePairsEl = document.getElementById('guide-pairs');
+        const leaderboardOverlay = document.getElementById('leaderboard-overlay');
+        const leaderboardList = document.getElementById('leaderboard-list');
+        const showLeaderboardButton = document.getElementById('show-leaderboard');
+        const closeLeaderboardButton = document.getElementById('close-leaderboard');
+        
+        // ====================================================================
+        // === AUDIO (Tone.js) ===
+        // ====================================================================
+        
+        const synth = new Tone.PolySynth(Tone.Synth).toDestination();
+        const startSynth = () => {
+             if (Tone.context.state !== 'running') {
+                Tone.start();
+             }
+        };
+
+        const playFlip = () => synth.triggerAttackRelease("C5", "8n");
+        const playMatch = () => synth.triggerAttackRelease(["E5", "G5", "C6"], "4n");
+        const playMistake = () => synth.triggerAttackRelease(["C3", "C#3"], "8n");
+        const playLevelUp = () => synth.triggerAttackRelease(["G4", "C5", "E5"], "2n");
+        const playGameOver = () => synth.triggerAttackRelease(["C3", "G2"], "1n");
+        
+        let victoryPart = null;
+        const playVictoryMusic = () => {
+            const melody = [
+                { note: 'C5', duration: '4n' },
+                { note: 'E5', duration: '4n' },
+                { note: 'G5', duration: '4n' },
+                { note: 'C6', duration: '2n' },
+                { note: 'G5', duration: '8n' },
+                { note: 'E5', duration: '8n' },
+                { note: 'C5', duration: '1n' }
+            ];
+            
+            victoryPart = new Tone.Part((time, value) => {
+                synth.triggerAttackRelease(value.note, value.duration, time);
+            }, melody).start(0);
+            
+            Tone.Transport.start();
+            
+            // Calcular la duración total de la melodía y parar el transporte después
+            const totalDuration = Tone.Time('4n').toSeconds() * 3 + Tone.Time('2n').toSeconds() + Tone.Time('8n').toSeconds() * 2 + Tone.Time('1n').toSeconds();
+            setTimeout(() => {
+                 Tone.Transport.stop();
+            }, totalDuration * 1000);
+        };
+        
+        const stopVictoryMusic = () => {
+            if (victoryPart) {
+                victoryPart.stop();
+                Tone.Transport.stop();
+                victoryPart = null;
+            }
+        };
+        
+
+        // ====================================================================
+        // === FUNCIONES DE UTILIDAD Y TIEMPO ===
+        // ====================================================================
+
+        // Función de utilidad para mezclar un array (Algoritmo Fisher-Yates)
+        const shuffle = (array) => {
+            for (let i = array.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [array[i], array[j]] = [array[j], array[i]];
+            }
+            return array;
+        };
+        
+        // Determina si dos cartas son un par.
+        const isMatch = (card1, card2) => {
+            const levelConfig = LEVELS[currentLevel];
+            const content1 = card1.dataset.content;
+            const content2 = card2.dataset.content;
+            
+            if (levelConfig.specialTheme) {
+                // Para temas especiales, verifica si ambos contenidos están en el mismo par.
+                return levelConfig.specialTheme.some(pair => 
+                    (pair.includes(content1) && pair.includes(content2)) && (content1 !== content2)
+                );
+            }
+            // Para temas normales, verifica si son idénticos.
+            return content1 === content2;
+        };
+        
+        // ====================================================================
+        // === LÓGICA DEL TEMPORIZADOR ===
+        // ====================================================================
+        
+        const updateTotalTimeDisplay = () => {
+             totalTimeDisplayEl.textContent = `Tiempo Total: ${window.formatTime(totalGameTime)}`;
+        };
+        
+        const startTotalTimer = () => {
+            if (totalTimerId === null) {
+                totalTimerId = setInterval(() => {
+                    totalGameTime++;
+                    updateTotalTimeDisplay();
+                }, 1000);
+            }
+        };
+
+        const stopTotalTimer = () => {
+            if (totalTimerId) {
+                clearInterval(totalTimerId);
+                totalTimerId = null;
+            }
+        };
+        
+        const updateLevelTimerDisplay = () => {
+            timerDisplayEl.textContent = `Tiempo: ${timeRemaining}s`;
+            if (timeRemaining <= 10) {
+                timerDisplayEl.classList.add('time-low');
+            } else {
+                timerDisplayEl.classList.remove('time-low');
+            }
+        };
+
+        const stopLevelTimer = () => {
+            if (timerId) {
+                clearInterval(timerId);
+                timerId = null;
+            }
+        };
+
+        const startLevelTimer = () => {
+            stopLevelTimer(); // Asegura que solo hay un temporizador de nivel corriendo
+            
+            // Al iniciar el nivel, guardamos el tiempo acumulado hasta ahora
+            timeBeforeCurrentLevel = totalGameTime; 
+            
+            timeRemaining = LEVELS[currentLevel].timeLimit;
+            updateLevelTimerDisplay();
+            // El totalTimer ya debe estar corriendo desde el inicio del juego.
+            
+            timerId = setInterval(() => {
+                timeRemaining--;
+                updateLevelTimerDisplay();
+
+                if (timeRemaining <= 0) {
+                    stopLevelTimer();
+                    handleGameOver();
+                }
+            }, 1000);
+        };
+        
+        const handleGameOver = () => {
+            stopTotalTimer(); // Detener el tiempo total al perder
+            playGameOver();
+            lockBoard = true;
+            
+            // Revertir el tiempo total al inicio de este nivel
+            totalGameTime = timeBeforeCurrentLevel; 
+            updateTotalTimeDisplay();
+
+            // Mostrar la ventana de derrota con solo la opción de reintentar
+            showMessage(
+                "¡Tiempo Agotado!",
+                `Perdiste el Nivel ${currentLevel}. Tu tiempo total acumulado se ha revertido al inicio de este nivel.`,
+                'DEFEAT'
+            );
+        };
+
+
+        // ====================================================================
+        // === LÓGICA DE INTERCAMBIO DE CARTAS (Niveles 5 y 6) ===
+        // ====================================================================
+
+        const swapRandomCards = (numSwaps) => {
+            const unmatchedCards = Array.from(gameBoardEl.children).filter(card => !card.classList.contains('matched'));
+            
+            if (unmatchedCards.length < 2 || numSwaps === 0) return;
+            
+            const cardIndices = shuffle(Array.from({ length: unmatchedCards.length }, (_, i) => i)).slice(0, numSwaps);
+            
+            if (cardIndices.length < numSwaps) return;
+            
+            const cardsToSwap = cardIndices.map(index => unmatchedCards[index]);
+            
+            // Asegurarse de que no estamos intentando intercambiar una carta consigo misma (debería ser imposible con shuffle/slice)
+            for (let i = 0; i < cardsToSwap.length; i += 2) {
+                if (i + 1 < cardsToSwap.length) {
+                    const cardA = cardsToSwap[i];
+                    const cardB = cardsToSwap[i + 1];
+                    
+                    animateSwap(cardA, cardB);
+                }
+            }
+        };
+
+        const animateSwap = (cardA, cardB) => {
+            // Bloquear el tablero Y el contador total durante la animación
+            lockBoard = true;
+            stopTotalTimer(); 
+            
+            const rectA = cardA.getBoundingClientRect();
+            const rectB = cardB.getBoundingClientRect();
+            const dx = rectB.left - rectA.left;
+            const dy = rectB.top - rectA.top;
+
+            cardA.style.setProperty('--dx', `${dx}px`);
+            cardA.style.setProperty('--dy', `${dy}px`);
+            cardB.style.setProperty('--dx', `${-dx}px`);
+            cardB.style.setProperty('--dy', `${-dy}px`);
+
+            cardA.classList.add('swapping');
+            cardB.classList.add('swapping');
+
+            // Intercambiar posiciones visualmente mediante animación.
+            // El intercambio en el DOM se hace al final.
+
+            setTimeout(() => {
+                // Intercambiar las posiciones en el DOM
+                const parent = gameBoardEl;
+                const temp = document.createElement('div'); // Nodo temporal
+                
+                // Si cardA y cardB no están en el DOM (ej. match anterior), prevenir error
+                if (!cardA.parentNode || !cardB.parentNode) {
+                    lockBoard = false;
+                    startTotalTimer();
+                    return;
+                }
+
+                parent.insertBefore(temp, cardA);
+                parent.insertBefore(cardA, cardB);
+                parent.insertBefore(cardB, temp);
+                parent.removeChild(temp);
+                
+                // Limpiar la animación
+                cardA.classList.remove('swapping');
+                cardB.classList.remove('swapping');
+                
+                // Desbloquear el tablero Y reanudar el contador total
+                lockBoard = false;
+                startTotalTimer(); 
+                
+            }, 1000); // 1 segundo de animación
+        };
+
+        // ====================================================================
+        // === LÓGICA PRINCIPAL DEL JUEGO ===
+        // ====================================================================
+        
+        // Función para limpiar el tablero y reiniciar variables
+        const resetLevelState = () => {
+             // Voltear todas las cartas que no fueron emparejadas para el reintento
+            Array.from(gameBoardEl.children).forEach(card => {
+                // Si la carta no está emparejada, se asegura de que no esté volteada
+                if (!card.classList.contains('matched')) {
+                    card.classList.remove('flipped');
+                }
+                card.addEventListener('click', flipCard); // Asegurarse de que el click esté activo
+            });
+
+            [firstCard, secondCard, lockBoard, matchedPairs] = [null, null, false, 0];
+        };
+
+        const createGame = (isRetry = false) => {
+            stopLevelTimer(); 
+            
+            if (isRetry) {
+                // REGLA: Si repite, el tiempo total vuelve al acumulado antes de empezar este nivel
+                totalGameTime = timeBeforeCurrentLevel; 
+                resetLevelState();
+                updateDisplay();
+                startLevelTimer();
+                startTotalTimer(); // Debe reanudar el total timer
+                return;
+            }
+            
+            // --- Creación normal (Inicio de Nivel 1 o Siguiente Nivel) ---
+            const levelConfig = LEVELS[currentLevel];
+            
+            // 1. Generar pares de cartas
+            let cardContents;
+            if (levelConfig.specialTheme) {
+                 // Para niveles temáticos, se toman los pares predefinidos.
+                cardContents = levelConfig.emojis; 
+            } else {
+                // Para niveles normales, se seleccionan los pares de emojis estándar.
+                const selectedEmojis = shuffle(levelConfig.emojis).slice(0, levelConfig.pairs);
+                cardContents = [...selectedEmojis, ...selectedEmojis];
+            }
+            
+            // 2. Mezclar el contenido
+            cardContents = shuffle(cardContents);
+
+            // 3. Configurar el Grid y limpiar el tablero
+            gameBoardEl.innerHTML = '';
+            const totalCards = cardContents.length;
+            
+            let cols;
+            if (totalCards === 16) {
+                cols = 4; // 4x4
+            } else if (totalCards === 12) {
+                cols = 4; // 3x4
+            } else if (totalCards === 10) {
+                cols = 5; // 2x5
+            } else if (totalCards === 8) {
+                cols = 4; // 2x4
+            } else {
+                cols = 3; // 2x3 para 6 cartas
+            }
+            
+            gameBoardEl.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
+            
+            // 4. Crear los elementos de las cartas
+            cardContents.forEach((content, index) => {
+                const cardEl = document.createElement('div');
+                cardEl.classList.add('card', 'aspect-square');
+                cardEl.dataset.content = content;
+                cardEl.dataset.index = index;
+                cardEl.innerHTML = `
+                    <div class="card-inner">
+                        <div class="card-face card-front ${levelConfig.specialTheme ? 'special' : ''}">${content}</div>
+                        <div class="card-face card-back">?</div>
+                    </div>
+                `;
+                cardEl.addEventListener('click', flipCard);
+                gameBoardEl.appendChild(cardEl);
+            });
+            
+            // 5. Reiniciar variables de estado del nivel
+            resetLevelState();
+            
+            updateDisplay();
+            drawSpecialGuide();
+            startLevelTimer(); 
+            startTotalTimer(); // Asegurar que el totalTimer esté corriendo al inicio del nivel
+        };
+
+        const drawSpecialGuide = () => {
+            const levelConfig = LEVELS[currentLevel];
+            
+            if (levelConfig.specialTheme) {
+                specialGuideEl.classList.remove('hidden');
+                guidePairsEl.innerHTML = '';
+                
+                // Los pares temáticos ya están en formato [A, B]
+                levelConfig.specialTheme.forEach(pair => {
+                    const pairEl = document.createElement('div');
+                    pairEl.classList.add('guide-item', 'text-2xl', 'text-yellow-100');
+                    pairEl.innerHTML = `${pair[0]} <span class="mx-1 text-yellow-300">➜</span> ${pair[1]}`;
+                    guidePairsEl.appendChild(pairEl);
+                });
+                
+            } else {
+                specialGuideEl.classList.add('hidden');
+            }
+        };
+
+        const updateDisplay = () => {
+            levelDisplayEl.textContent = `Nivel: ${currentLevel}`;
+            scoreDisplayEl.textContent = `Pares: ${matchedPairs}/${LEVELS[currentLevel].pairs}`;
+            updateLevelTimerDisplay(); 
+            updateTotalTimeDisplay(); 
+            playerNameDisplay.textContent = `Jugador: ${window.userName}`;
+        };
+
+        const flipCard = (event) => {
+            startSynth();
+            if (lockBoard || timeRemaining <= 0) return; 
+            const target = event.currentTarget;
+            if (target === firstCard) return; 
+            if (target.classList.contains('matched')) return; 
+            
+            playFlip();
+            target.classList.add('flipped');
+
+            if (!firstCard) {
+                firstCard = target;
+                return;
+            }
+
+            secondCard = target;
+            lockBoard = true; 
+            
+            stopTotalTimer(); // Pausar tiempo total durante la comprobación
+            checkForMatch();
+        };
+
+        const checkForMatch = () => {
+            if (isMatch(firstCard, secondCard)) {
+                handleMatch();
+            } else {
+                handleMistake();
+            }
+        };
+
+        const handleMatch = () => {
+            playMatch();
+            
+            firstCard.classList.add('matched');
+            secondCard.classList.add('matched');
+            firstCard.removeEventListener('click', flipCard);
+            secondCard.removeEventListener('click', flipCard);
+            
+            matchedPairs++;
+            
+            window.saveGameState && window.saveGameState(currentLevel, matchedPairs);
+
+            updateDisplay();
+            
+            startTotalTimer(); // Reanudar tiempo total
+            resetBoard();
+
+            if (matchedPairs === LEVELS[currentLevel].pairs) {
+                stopLevelTimer(); 
+                setTimeout(levelComplete, 800);
+            }
+        };
+
+        const handleMistake = () => {
+            playMistake();
+            
+            const levelConfig = LEVELS[currentLevel];
+            const swapAmount = levelConfig.swapOnMistake;
+            
+            setTimeout(() => {
+                firstCard.classList.remove('flipped');
+                secondCard.classList.remove('flipped');
+                
+                // Reanudar tiempo total justo antes de resetear
+                startTotalTimer();
+                resetBoard();
+                
+                if (swapAmount > 0) {
+                    swapRandomCards(swapAmount);
+                }
+                
+            }, swapAmount > 0 ? 1500 : 1000); 
+        };
+
+        const resetBoard = () => {
+            [firstCard, secondCard, lockBoard] = [null, null, false];
+        };
+        
+        const showMessage = (title, text, state = 'NORMAL') => {
+            stopLevelTimer();
+            stopTotalTimer(); // Asegurar que el tiempo esté detenido al mostrar cualquier modal
+            stopVictoryMusic(); // Detener la música si estaba sonando
+
+            messageTitle.textContent = title;
+            messageText.textContent = text;
+            actionButton.classList.remove('bg-[#dc2626]', 'hover:bg-[#b91c1c]', 'bg-[#f59e0b]', 'hover:bg-[#d97706]');
+            actionButton.classList.add('bg-[#10b981]', 'hover:bg-[#059669]');
+
+            if (state === 'DEFEAT') {
+                // Derrota: Reintentar nivel
+                actionButton.textContent = `🔄 Perdiste. Reintentar Nivel ${currentLevel}`;
+                actionButton.classList.remove('bg-[#10b981]', 'hover:bg-[#059669]');
+                actionButton.classList.add('bg-[#f59e0b]', 'hover:bg-[#d97706]'); // Naranja para reintentar
+                actionButton.onclick = () => { 
+                    hideMessage(); 
+                    createGame(true); // Reintentar: ajusta el tiempo
+                };
+            } else if (state === 'LEVEL_COMPLETE') {
+                // Nivel Completo: Continuar al siguiente
+                const nextLevelNum = currentLevel + 1;
+                actionButton.textContent = `Continuar al Nivel ${nextLevelNum}`;
+                actionButton.onclick = nextLevel; // Lógica de continuación normal
+            } else if (state === 'VICTORY') { 
+                // Victoria Final: Reiniciar todo
+                actionButton.textContent = '🎉 ¡Volver a Jugar desde Nivel 1!';
+                actionButton.onclick = () => {
+                    currentLevel = 1; 
+                    totalGameTime = 0; 
+                    timeBeforeCurrentLevel = 0;
+                    hideMessage(); 
+                    // Necesitamos volver a mostrar la pantalla de inicio para que el usuario pueda cambiar de nombre si quiere
+                    // Pero por ahora, simplemente reiniciamos el juego y el tiempo
+                    createGame();
+                };
+            } else { // NORMAL (Primer Inicio de Nivel)
+                 actionButton.textContent = `Iniciar Nivel 1`;
+                 actionButton.onclick = nextLevel;
+            }
+            
+            messageOverlay.classList.remove('hidden');
+            setTimeout(() => messageBox.classList.remove('scale-0'), 100);
+        };
+        
+        const hideMessage = () => {
+            messageBox.classList.add('scale-0');
+            setTimeout(() => messageOverlay.classList.add('hidden'), 500);
+        };
+        
+        const levelComplete = () => {
+            // Ya se llamó a stopLevelTimer() y stopTotalTimer() antes de llamar aquí.
+            
+            if (currentLevel === MAX_LEVEL) {
+                // VICTORY SCREEN
+                playVictoryMusic();
+                
+                const finalTime = totalGameTime;
+                window.saveTotalTime && window.saveTotalTime(finalTime); // Guardar el tiempo final
+                
+                showMessage(
+                    "¡GRAN VICTORIA! ¡Misión Cumplida!",
+                    `Has salvado a todos los animales en un tiempo total de: ${window.formatTime(finalTime)}. ¡Felicidades, ${window.userName}!`,
+                    'VICTORY'
+                );
+                
+            } else {
+                // LEVEL UP
+                playLevelUp();
+                
+                // Mostrar mensaje de nivel completado
+                showMessage(
+                    `¡Nivel ${currentLevel} Completado!`, // Muestra el nivel que ACABA de completar
+                    `Preparado para el desafío del Nivel ${currentLevel + 1}. Pares a encontrar: ${LEVELS[currentLevel + 1].pairs}.`,
+                    'LEVEL_COMPLETE'
+                );
+            }
+        };
+        
+        const nextLevel = () => {
+            hideMessage();
+            // Si la función es llamada desde el botón de "Continuar", el nivel ya fue completado, así que se incrementa
+            if (currentLevel < MAX_LEVEL) {
+                 currentLevel++;
+            } else if (currentLevel === MAX_LEVEL && totalGameTime > 0) {
+                 // Si se llama después de la victoria final, se reinicia al nivel 1
+                 currentLevel = 1;
+                 totalGameTime = 0;
+            }
+            // Si es el inicio (currentLevel=1 y totalGameTime=0), no se incrementa, solo se crea
+            
+            createGame();
+        };
+
+        // ====================================================================
+        // === LEADERBOARD (Firebase) ===
+        // ====================================================================
+
+        window.startLeaderboardListener = () => {
+            if (!window.db || !window.appId) return;
+
+            const leaderboardCollectionRef = collection(window.db, `/artifacts/${window.appId}/public/data/leaderboard`);
+            
+            // Consulta: Obtener los mejores 10, ordenados por tiempo total (ascendente)
+            const q = query(
+                leaderboardCollectionRef, 
+                orderBy("timeSeconds", "asc"), 
+                limit(10)
+            );
+
+            onSnapshot(q, (snapshot) => {
+                const times = [];
+                snapshot.forEach((doc) => {
+                    times.push(doc.data());
+                });
+
+                leaderboardList.innerHTML = '';
+                if (times.length === 0) {
+                    leaderboardList.innerHTML = '<p class="p-4 text-gray-300">Sé el primero en completar todos los niveles!</p>';
+                    return;
+                }
+
+                times.forEach((entry, index) => {
+                    const isCurrentUser = entry.userId === window.userId;
+                    const row = document.createElement('div');
+                    row.classList.add('leaderboard-row', 'flex', 'p-3', 'text-sm');
+                    if (isCurrentUser) {
+                        row.classList.add('current-user');
+                    }
+                    
+                    const displayName = entry.userName || (entry.userId.substring(0, 8) + '...');
+                    const displayTime = entry.formattedTime || window.formatTime(entry.timeSeconds);
+
+                    row.innerHTML = `
+                        <span class="w-1/6 font-extrabold">${index + 1}</span>
+                        <span class="w-3/6 text-left font-medium truncate">${displayName} ${isCurrentUser ? '(Tú)' : ''}</span>
+                        <span class="w-2/6 text-right font-mono">${displayTime}</span>
+                    `;
+                    leaderboardList.appendChild(row);
+                });
+            }, (error) => {
+                console.error("Error al escuchar el leaderboard:", error);
+                leaderboardList.innerHTML = '<p class="p-4 text-red-300">Error al cargar la tabla de tiempos.</p>';
+            });
+        };
+
+        showLeaderboardButton.addEventListener('click', () => {
+             leaderboardOverlay.classList.remove('hidden');
+        });
+
+        closeLeaderboardButton.addEventListener('click', () => {
+             leaderboardOverlay.classList.add('hidden');
+        });
+
+        // ====================================================================
+        // === GESTIÓN DE INICIO Y AUTENTICACIÓN (NUEVO) ===
+        // ====================================================================
+
+        // Habilita el botón de inicio una vez que Firebase ha autenticado.
+        window.initGameInterface = () => {
+            authStatus.textContent = `¡Conectado! Tu ID de sesión es único.`;
+            
+            // --- NUEVO: Cargar nombre de localStorage ---
+            const savedName = localStorage.getItem('noah_ark_username');
+            if (savedName) {
+                usernameInput.value = savedName;
+                // Si hay nombre guardado, lo usamos y pasamos directamente a iniciar sesión
+                window.userName = savedName;
+                loginOverlay.classList.add('hidden');
+                gameContainer.classList.remove('hidden');
+                initGameFlow(true); // Pasar un flag para indicar que es una sesión guardada
+                return; 
+            }
+            // ------------------------------------------
+            
+            startGameButton.disabled = false;
+            startGameButton.textContent = "Empezar a Jugar";
+            
+            // Si la conexión falló, se muestra el error de autenticación
+            if (!window.db) {
+                authStatus.textContent = 'ERROR: No se pudo conectar a Firebase. El progreso no se guardará.';
+                startGameButton.classList.add('bg-gray-500', 'hover:bg-gray-500');
+            }
+        };
+
+        // Event listener para el botón de inicio/registro de nombre
+        startGameButton.addEventListener('click', () => {
+            const name = usernameInput.value.trim();
+            if (name.length < 2) {
+                usernameInput.classList.add('border-2', 'border-red-500');
+                authStatus.textContent = 'Por favor, introduce un nombre o alias válido (mínimo 2 caracteres).';
+                return;
+            }
+            usernameInput.classList.remove('border-2', 'border-red-500');
+            
+            // 1. Guardar el nombre de usuario
+            window.userName = name;
+            // --- NUEVO: Guardar el nombre en localStorage ---
+            localStorage.setItem('noah_ark_username', name);
+            // ------------------------------------------------
+            
+
+            // 2. Ocultar la pantalla de inicio de sesión
+            loginOverlay.classList.add('hidden');
+
+            // 3. Mostrar el contenedor principal del juego
+            gameContainer.classList.remove('hidden');
+            
+            // 4. Iniciar la secuencia de juego (mostrar el modal de bienvenida del Nivel 1)
+            initGameFlow();
+        });
+
+        // Función que inicia el flujo del juego (mostrar modal de bienvenida del Nivel 1)
+        // Se modifica para aceptar un parámetro
+        const initGameFlow = (isSavedSession = false) => {
+             // Asegurar que los contadores estén detenidos al inicio
+            stopLevelTimer();
+            stopTotalTimer();
+            currentLevel = 1; // Asegurar que siempre inicie en Nivel 1 después del login
+            totalGameTime = 0;
+            timeBeforeCurrentLevel = 0;
+
+            actionButton.addEventListener('click', startSynth); 
+            
+            // Configurar el botón de inicio para que inicie el Nivel 1
+            actionButton.textContent = `Iniciar Nivel ${currentLevel}`;
+            actionButton.onclick = nextLevel; 
+            
+            // Mostrar la ventana de bienvenida
+            let welcomeTitle = "¡Comienza el Juego!";
+            let welcomeText = `Bienvenido, ${window.userName}. Encuentra todos los pares de animales para pasar de nivel y registrar tu tiempo.`;
+            
+            if (isSavedSession) {
+                 welcomeTitle = "¡Bienvenido de nuevo!";
+                 welcomeText = `Continuamos, ${window.userName}. Listo para iniciar el Nivel 1 y registrar tu tiempo.`;
+            }
+
+            showMessage(
+                welcomeTitle,
+                welcomeText,
+                'NORMAL'
+            );
+            
+            updateDisplay(); // Actualiza el display con el nombre
+            
+            // --- NUEVO: Mostrar el botón de cerrar sesión
+            if (logoutButton) {
+                logoutButton.classList.remove('hidden');
+            }
+            // ----------------------------------------------
+        };
+
+        // --------------------------------------------------------------------
+        // --- NUEVA FUNCIÓN: Cerrar Sesión y Eliminar el Nombre Guardado ---
+        // --------------------------------------------------------------------
+        const logoutUser = () => {
+            // 1. Limpiar el almacenamiento local
+            localStorage.removeItem('noah_ark_username');
+            
+            // 2. Reiniciar el estado del juego (por si estaba en medio de uno)
+            stopLevelTimer();
+            stopTotalTimer();
+            currentLevel = 1;
+            totalGameTime = 0;
+            timeBeforeCurrentLevel = 0;
+            
+            // 3. Ocultar el juego y mostrar el login
+            gameContainer.classList.add('hidden');
+            loginOverlay.classList.remove('hidden');
+            usernameInput.value = ''; // Limpiar el input
+
+            // 4. Ocultar el botón de cerrar sesión (se volverá a mostrar al iniciar)
+            if (logoutButton) {
+                logoutButton.classList.add('hidden');
+            }
+
+            // Opcional: Mostrar un mensaje
+            alert('Has cerrado sesión. Tu nombre ha sido olvidado.');
+        };
+        // --------------------------------------------------------------------
+
+        // --------------------------------------------------------------------
+        // --- NUEVO: Agregar el Event Listener al botón de cerrar sesión ---
+        // --------------------------------------------------------------------
+        if (logoutButton) {
+             logoutButton.addEventListener('click', logoutUser);
+        }
+        // --------------------------------------------------------------------
+        
+        // Si la conexión de Firebase falla, el botón de inicio se mantiene deshabilitado.
+        
+    </script>
+</body>
+</html>
